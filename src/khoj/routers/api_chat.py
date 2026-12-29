@@ -556,6 +556,45 @@ def chat_sessions(
     return Response(content=json.dumps(session_values), media_type="application/json", status_code=200)
 
 
+@api_chat.get("/sessions/search")
+@requires(["authenticated"])
+def search_chat_sessions(
+    request: Request,
+    common: CommonQueryParams,
+    q: Optional[str] = None,
+):
+    user = request.user.object
+
+    # Search Conversation Sessions by keyword in title, slug or message text.
+    # An empty query returns no results rather than an error, so clients can
+    # call this on every keystroke without special-casing a cleared search box.
+    results = ConversationAdapters.search_conversation_sessions(user, request.user.client_app, query=q or "")
+
+    session_values = [
+        {
+            "conversation_id": str(conversation.id),
+            "slug": conversation.title or conversation.slug,
+            "agent_name": conversation.agent.name if conversation.agent else None,
+            "created": conversation.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "updated": conversation.updated_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "agent_icon": conversation.agent.style_icon if conversation.agent else None,
+            "agent_color": conversation.agent.style_color if conversation.agent else None,
+            "agent_is_hidden": conversation.agent.is_hidden if conversation.agent else None,
+            "snippet": snippet,
+        }
+        for conversation, snippet in results
+    ]
+
+    update_telemetry_state(
+        request=request,
+        telemetry_type="api",
+        api="search_chat_sessions",
+        **common.__dict__,
+    )
+
+    return Response(content=json.dumps(session_values), media_type="application/json", status_code=200)
+
+
 @api_chat.post("/sessions")
 @requires(["authenticated"])
 async def create_chat_session(
