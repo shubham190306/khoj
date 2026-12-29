@@ -17,6 +17,7 @@ from typing import (
     List,
     Optional,
     ParamSpec,
+    Tuple,
     TypeVar,
 )
 
@@ -25,7 +26,8 @@ from apscheduler.job import Job
 from asgiref.sync import sync_to_async
 from django.contrib.sessions.backends.db import SessionStore
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import Prefetch, Q, TextField
+from django.db.models.functions import Cast
 from django.db.models.manager import BaseManager
 from django.db.utils import IntegrityError
 from django.utils import timezone as django_timezone
@@ -1103,6 +1105,95 @@ class ConversationAdapters:
             .prefetch_related("agent")
             .order_by("-updated_at")
         )
+
+    @staticmethod
+    def _message_texts(conversation_log) -> List[str]:
+        """Extract plain message texts from a conversation_log JSON blob."""
+        texts = []
+        if not isinstance(conversation_log, dict):
+            return texts
+        for message in conversation_log.get("chat") or []:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("message")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                # Multimodal messages store content as a list of parts.
+                parts = [
+                    part["text"]
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                ]
+                if parts:
+                    texts.append(" ".join(parts))
+        return texts
+
+    @staticmethod
+    def _search_snippet(text: str, query: str, radius: int = 60) -> Optional[str]:
+        """Return a short excerpt of text around the first case-insensitive match."""
+        index = text.lower().find(query.lower())
+        if index == -1:
+            return None
+        start = max(0, index - radius)
+        end = min(len(text), index + len(query) + radius)
+        snippet = " ".join(text[start:end].split())
+        if start > 0:
+            snippet = f"…{snippet}"
+        if end < len(text):
+            snippet = f"{snippet}…"
+        return snippet
+
+    @staticmethod
+    @require_valid_user
+    def search_conversation_sessions(
+        user: KhojUser, client_application: ClientApplication = None, query: str = "", limit: int = 50
+    ) -> List[Tuple[Conversation, Optional[str]]]:
+        """Search the user's conversations by keyword.
+
+        Matches case-insensitively against the title, slug and message text.
+        Returns (conversation, snippet) pairs, newest first, where snippet is
+        an excerpt around the first matching message or None for title/slug-only
+        matches.
+        """
+        query = (query or "").strip()
+        if not query:
+            return []
+
+        # Prefilter in the DB. Casting the JSON log to text is portable across
+        # Postgres and SQLite, unlike vendor-specific JSON operators. It can
+        # over-match (e.g. the query appearing in a JSON key), so matches are
+        # verified in Python below. This scans the requesting user's rows only;
+        # a trigram/full-text index can replace it if conversation volume grows.
+        candidates = (
+            Conversation.objects.filter(user=user, client=client_application)
+            .annotate(conversation_log_text=Cast("conversation_log", output_field=TextField()))
+            .filter(
+                Q(title__icontains=query)
+                | Q(slug__icontains=query)
+                | Q(conversation_log_text__icontains=query)
+            )
+            .select_related("agent")
+            .order_by("-updated_at")
+        )
+
+        results: List[Tuple[Conversation, Optional[str]]] = []
+        lowered_query = query.lower()
+        for conversation in candidates:
+            snippet = None
+            for text in ConversationAdapters._message_texts(conversation.conversation_log):
+                snippet = ConversationAdapters._search_snippet(text, query)
+                if snippet is not None:
+                    break
+            title_match = lowered_query in (conversation.title or "").lower() or lowered_query in (
+                conversation.slug or ""
+            ).lower()
+            if snippet is None and not title_match:
+                continue
+            results.append((conversation, snippet))
+            if len(results) >= limit:
+                break
+        return results
 
     @staticmethod
     @arequire_valid_user
